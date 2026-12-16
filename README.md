@@ -38,4 +38,8 @@ Les données sont conservées dans le volume `pgdata`. Pour repartir de zéro :
 
     docker compose exec db psql -U postgres -d app -c "SELECT email, is_admin FROM users;"
 
-Adminer est disponible sur http://localhost:8080 (serveur `db`, utilisateur `postgres`, base `app`).
+Adminer (désactivé par défaut) : `docker compose --profile tools up -d adminer`, puis http://localhost:8080 (serveur `db`, utilisateur `postgres`, base `app`).
+
+## Production
+
+Déploiement sur VPS, CI/CD et tests de sécurité : voir [`docs/`](./docs/README.md).

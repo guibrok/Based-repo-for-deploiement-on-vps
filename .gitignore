@@ -1,3 +1,9 @@
 node_modules
 dist
 .env
+
+# Fichiers de travail du déploiement (serveur)
+.deploy.lock
+.deploy-history
+# Rapports de sécurité générés en local
+zap-out/

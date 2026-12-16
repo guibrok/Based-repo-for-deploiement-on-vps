@@ -3,3 +3,9 @@ dist
 .env
 .git
 corrige
+.github
+docs
+scripts
+.zap
+infra
+*.md

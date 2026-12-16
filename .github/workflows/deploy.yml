@@ -1,0 +1,83 @@
+# =============================================================================
+# CI/CD : à chaque push sur main
+#   1. pentest  -> tous les tests de sécurité (workflow pentest.yml)
+#   2. deploy   -> uniquement si 1. est 100 % vert : SSH sur le VPS + deploy.sh
+#   3. vérification publique en HTTPS
+# Un seul test de sécurité en échec = pas de déploiement.
+# =============================================================================
+name: CI/CD - Pentest puis déploiement
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # bouton "Run workflow" pour redéployer à la main
+
+# Jamais deux déploiements en parallèle ; un déploiement en cours n'est pas annulé
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+# Moindre privilège pour le GITHUB_TOKEN
+permissions:
+  contents: read
+
+jobs:
+  pentest:
+    name: Tests de sécurité
+    uses: ./.github/workflows/pentest.yml
+
+  deploy:
+    name: Déploiement sur le VPS
+    needs: pentest # <- c'est cette ligne qui rend le pentest bloquant
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: ${{ vars.PUBLIC_URL }}
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+      APP_DIR: ${{ vars.APP_DIR || '/home/deploy/app' }}
+    steps:
+      - name: Vérifier la configuration
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          missing=0
+          for v in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS; do
+            if [ -z "${!v}" ]; then echo "::error::Secret $v manquant"; missing=1; fi
+          done
+          exit $missing
+
+      - name: Configurer la clé SSH
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # Empreinte du serveur épinglée : pas de StrictHostKeyChecking=no (protège du MITM)
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Lancer deploy.sh sur le VPS
+        run: |
+          ssh -i ~/.ssh/deploy_key -p "$VPS_PORT" \
+              -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 \
+              "$VPS_USER@$VPS_HOST" \
+              "bash $APP_DIR/deploy.sh ${{ github.sha }}"
+
+      - name: Vérifier l'API publique (HTTPS)
+        if: vars.PUBLIC_URL != ''
+        run: |
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
+               "${{ vars.PUBLIC_URL }}/auth"
+          echo
+          echo "Version ${GITHUB_SHA::7} en ligne sur ${{ vars.PUBLIC_URL }}"
+
+      - name: Nettoyer la clé
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
