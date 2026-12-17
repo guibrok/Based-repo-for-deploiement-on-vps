@@ -1,110 +1,95 @@
 #!/usr/bin/env bash
 # =============================================================================
-# deploy.sh — Déploiement de l'API sur le VPS (appelé par GitHub Actions via SSH,
-# ou à la main en cas de besoin).
+# deploy.sh : met à jour et relance l'API sur le VPS.
 #
-# Usage :
-#   bash deploy.sh            -> déploie la dernière version de origin/main
-#   bash deploy.sh <sha>      -> déploie un commit précis (c'est ce que fait la CI)
+# Usage (depuis n'importe quel dossier) :
+#   bash deploy.sh
 #
-# Ce que fait le script :
-#   1. vérifie les prérequis (.env, docker, git)
-#   2. pose un verrou (deux déploiements ne peuvent pas se chevaucher)
-#   3. place le code exactement sur le commit demandé
-#   4. reconstruit et redémarre les containers
-#   5. vérifie que l'API répond (health check)
-#   6. en cas d'échec : revient automatiquement au commit précédent (rollback)
+# Déroulé :
+#   1. vérifie .env, docker, le plugin compose, et le verrou (un seul déploiement à la fois)
+#   2. refuse de continuer s'il y a du travail local non commité (rien n'est écrasé)
+#   3. met le code à jour depuis origin/main (fast-forward seulement)
+#   4. build de l'image AVANT tout redémarrage : si le build casse, l'ancienne version reste en ligne
+#   5. recrée nginx si default.conf a changé (fichier monté : Docker ne voit pas la modification)
+#   6. démarre / met à jour les containers, sans arrêter les autres
+#   7. health check : code d'erreur + logs si l'API ne répond pas
+#   8. supprime les images orphelines (jamais les volumes : pas de données perdues)
 #
-# Code de sortie : 0 = déployé et en bonne santé, 1 = échec (la CI passe au rouge)
+# Code de sortie : 0 = en ligne, 1 = échec (le job GitHub Actions passe au rouge)
 # =============================================================================
 
-# Tout le script est dans une fonction : bash la lit en entier avant de
-# l'exécuter. Indispensable, car "git reset" peut réécrire ce fichier pendant
-# qu'il tourne.
+# Tout est dans une fonction : bash lit le fichier en entier avant de l'exécuter,
+# donc un "git pull" qui modifie ce script pendant le run ne casse pas l'exécution.
 main() {
   set -Eeuo pipefail
 
-  # Réglages surchargeables par variables d'environnement
+  local APP_DIR OLD_HEAD NEW_HEAD
   APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  BRANCH="${DEPLOY_BRANCH:-main}"
   HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:7700/auth}"
-  HEALTH_RETRIES="${HEALTH_RETRIES:-30}" # x 2 s = 60 s max
-  local TARGET PREVIOUS
-
-  # Commit à déployer : argument, ou commande SSH forcée (voir docs/03), ou tête de branche
-  TARGET="${1:-${SSH_ORIGINAL_COMMAND:-}}"
-  TARGET="${TARGET##* }"   # garde le dernier mot (cas "bash deploy.sh <sha>" en commande forcée)
-  [ "$TARGET" = "deploy.sh" ] && TARGET=""
-
   cd "$APP_DIR"
-  log "Déploiement dans $APP_DIR"
+
+  log "Dossier de l'application : $APP_DIR"
 
   # --- 1. Prérequis -----------------------------------------------------------
-  [ -f .env ] || die "fichier .env manquant dans $APP_DIR (voir docs/02-runbook-deploiement.md)"
+  [ -f .env ] || die ".env absent. Fais : cp .env.example .env, puis remplis les valeurs."
   command -v docker >/dev/null || die "docker n'est pas installé"
   docker compose version >/dev/null 2>&1 || die "le plugin docker compose est absent"
 
-  # --- 2. Verrou ---------------------------------------------------------------
   exec 9>"$APP_DIR/.deploy.lock"
   flock -n 9 || die "un autre déploiement est déjà en cours"
 
-  # --- 3. Code -----------------------------------------------------------------
-  PREVIOUS="$(git rev-parse HEAD)"
-  log "Version actuelle : ${PREVIOUS:0:7}"
-
-  git fetch --prune --quiet origin "$BRANCH"
-  if [ -z "$TARGET" ]; then
-    TARGET="$(git rev-parse "origin/$BRANCH")"
-  fi
-  # On n'accepte qu'un SHA de commit (évite toute injection via l'argument)
-  [[ "$TARGET" =~ ^[0-9a-f]{7,40}$ ]] || die "référence invalide : '$TARGET' (SHA attendu)"
-  git cat-file -e "$TARGET^{commit}" 2>/dev/null || die "commit $TARGET introuvable après fetch"
-  # Sécurité : on ne déploie que des commits présents sur la branche de prod
-  git merge-base --is-ancestor "$TARGET" "origin/$BRANCH" \
-    || die "le commit $TARGET n'est pas sur origin/$BRANCH"
-
-  log "Passage sur ${TARGET:0:7}"
-  # Le serveur est un miroir du dépôt : les modifs locales sont écrasées (.env est ignoré par git)
-  git reset --hard --quiet "$TARGET"
-
-  # --- 4. Build + démarrage ----------------------------------------------------
-  if ! start_stack; then
-    rollback "$PREVIOUS"
-    die "échec du build ou du démarrage — rollback effectué vers ${PREVIOUS:0:7}"
+  # --- 2. Pas de travail local écrasé -------------------------------------------
+  if [ -n "$(git status --porcelain)" ]; then
+    git status --short >&2
+    die "modifications locales non commitées sur le serveur. Je ne touche à rien."
   fi
 
-  # --- 5. Health check ---------------------------------------------------------
-  if ! wait_healthy; then
-    log "Derniers logs de l'API :"
-    docker compose logs --tail=40 api || true
-    rollback "$PREVIOUS"
-    die "l'API ne répond pas — rollback effectué vers ${PREVIOUS:0:7}"
+  # --- 3. Code à jour depuis main ---------------------------------------------
+  OLD_HEAD="$(git rev-parse HEAD)"
+  git checkout -q main
+  git pull --ff-only -q origin main || die "mise à jour impossible (historique divergent de origin/main)"
+  NEW_HEAD="$(git rev-parse HEAD)"
+
+  if [ "$OLD_HEAD" = "$NEW_HEAD" ]; then
+    log "Code déjà à jour ($(git rev-parse --short HEAD))"
+  else
+    log "Code mis à jour : ${OLD_HEAD:0:7} -> ${NEW_HEAD:0:7}"
   fi
 
-  # --- 6. Ménage ---------------------------------------------------------------
+  # --- 4. Build d'abord -------------------------------------------------------
+  log "Build de l'image API"
+  docker compose build api || die "le build a échoué. Les containers en cours n'ont PAS été touchés."
+
+  # --- 5. Nginx si sa config a changé ------------------------------------------
+  if ! git diff --quiet "$OLD_HEAD" "$NEW_HEAD" -- default.conf; then
+    log "default.conf modifié : recréation du container nginx"
+    docker compose up -d --force-recreate nginx
+  fi
+
+  # --- 6. Démarrage -----------------------------------------------------------
+  log "Démarrage des containers (sans arrêt des autres)"
+  docker compose up -d
+
+  # --- 7. Health check ---------------------------------------------------------
+  wait_healthy "$HEALTH_URL" || {
+    log "Derniers logs :"
+    docker compose logs --tail=60 api nginx || true
+    die "l'API ne répond pas sur $HEALTH_URL après 60 s"
+  }
+
+  # --- 8. Ménage (images seulement, jamais les volumes) ------------------------
   docker image prune -f >/dev/null || true
-  echo "$(date -Iseconds) ${TARGET}" >> "$APP_DIR/.deploy-history"
-  log "OK : version ${TARGET:0:7} en ligne"
+
+  log "OK : version $(git rev-parse --short HEAD) en ligne"
 }
 
 log() { echo "[deploy $(date +%H:%M:%S)] $*"; }
 die() { echo "[deploy] ERREUR : $*" >&2; exit 1; }
 
-start_stack() {
-  log "Build de l'image"
-  docker compose build --pull api || return 1
-  log "Démarrage des containers"
-  docker compose up -d --remove-orphans || return 1
-  # La config Nginx est un fichier monté : docker ne voit pas ses changements
-  docker compose exec -T nginx nginx -t >/dev/null 2>&1 || return 1
-  docker compose exec -T nginx nginx -s reload >/dev/null || return 1
-}
-
 wait_healthy() {
-  log "Vérification de $HEALTH_URL"
-  local i
-  for ((i = 1; i <= HEALTH_RETRIES; i++)); do
-    if curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1; then
+  local url="$1" i
+  for ((i = 1; i <= 30; i++)); do
+    if curl -fsS --max-time 3 "$url" >/dev/null 2>&1; then
       log "API en bonne santé (tentative $i)"
       return 0
     fi
@@ -113,13 +98,4 @@ wait_healthy() {
   return 1
 }
 
-rollback() {
-  local prev="$1"
-  log "ROLLBACK vers ${prev:0:7}"
-  git reset --hard --quiet "$prev"
-  # Remarque : les migrations de BDD ne sont pas annulées (voir docs/02, section rollback)
-  start_stack && wait_healthy || log "ATTENTION : le rollback lui-même a échoué, intervention manuelle requise"
-}
-
-main "$@"
-exit
+main "$@"; exit $?

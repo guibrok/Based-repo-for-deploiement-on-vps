@@ -16,9 +16,6 @@ services:
 
   adminer:
     image: adminer
-    # Outil d'admin : ne démarre pas par défaut (ni en prod).
-    # Pour l'utiliser : docker compose --profile tools up -d adminer
-    profiles: ["tools"]
     ports:
       # Accessible uniquement depuis la machine (tunnel SSH sur un VPS)
       - "127.0.0.1:8080:8080"
